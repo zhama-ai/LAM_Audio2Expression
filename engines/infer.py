@@ -41,8 +41,14 @@ from models.utils import smooth_mouth_movements, apply_frame_blending, apply_sav
 
 INFER = Registry("infer")
 
+def get_device(use_gpu=True):
+    """Get the appropriate device (CUDA or CPU)"""
+    if use_gpu and torch.cuda.is_available():
+        return torch.device("cuda")
+    return torch.device("cpu")
+
 class InferBase:
-    def __init__(self, cfg, model=None, verbose=False) -> None:
+    def __init__(self, cfg, model=None, verbose=False, use_gpu=True) -> None:
         torch.multiprocessing.set_sharing_strategy("file_system")
         self.logger = get_root_logger(
             log_file=os.path.join(cfg.save_path, "infer.log"),
@@ -51,6 +57,9 @@ class InferBase:
         self.logger.info("=> Loading config ...")
         self.cfg = cfg
         self.verbose = verbose
+        self.use_gpu = use_gpu and torch.cuda.is_available()
+        self.device = get_device(self.use_gpu)
+        self.logger.info(f"Using device: {self.device}")
         if self.verbose:
             self.logger.info(f"Save path: {cfg.save_path}")
             self.logger.info(f"Config:\n{cfg.pretty_text}")
@@ -64,14 +73,15 @@ class InferBase:
         model = build_model(self.cfg.model)
         n_parameters = sum(p.numel() for p in model.parameters() if p.requires_grad)
         self.logger.info(f"Num params: {n_parameters}")
+        model = model.to(self.device)
         model = create_ddp_model(
-            model.cuda(),
+            model,
             broadcast_buffers=False,
             find_unused_parameters=self.cfg.find_unused_parameters,
         )
         if os.path.isfile(self.cfg.weight):
             self.logger.info(f"Loading weight at: {self.cfg.weight}")
-            checkpoint = torch.load(self.cfg.weight)
+            checkpoint = torch.load(self.cfg.weight, map_location=self.device)
             weight = OrderedDict()
             for key, value in checkpoint["state_dict"].items():
                 if key.startswith("module."):
@@ -117,9 +127,9 @@ class Audio2ExpressionInfer(InferBase):
         with torch.no_grad():
             input_dict = {}
             input_dict['id_idx'] = F.one_hot(torch.tensor(self.cfg.id_idx),
-                                             self.cfg.model.backbone.num_identity_classes).cuda(non_blocking=True)[None,...]
+                                             self.cfg.model.backbone.num_identity_classes).to(self.device)[None,...]
             speech_array, ssr = librosa.load(self.cfg.audio_input, sr=16000)
-            input_dict['input_audio_array'] = torch.FloatTensor(speech_array).cuda(non_blocking=True)[None,...]
+            input_dict['input_audio_array'] = torch.FloatTensor(speech_array).to(self.device)[None,...]
 
             end = time.time()
             output_dict = self.model(input_dict)
@@ -198,9 +208,9 @@ class Audio2ExpressionInfer(InferBase):
             try:
                 input_dict = {}
                 input_dict['id_idx'] = F.one_hot(torch.tensor(self.cfg.id_idx),
-                                                 self.cfg.model.backbone.num_identity_classes).cuda(non_blocking=True)[
+                                                 self.cfg.model.backbone.num_identity_classes).to(self.device)[
                     None, ...]
-                input_dict['input_audio_array'] = torch.FloatTensor(input_audio).cuda(non_blocking=True)[None, ...]
+                input_dict['input_audio_array'] = torch.FloatTensor(input_audio).to(self.device)[None, ...]
                 output_dict = self.model(input_dict)
                 out_exp = output_dict['pred_exp'].squeeze().cpu().numpy()[start_frame:, :]
             except:
